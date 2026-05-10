@@ -1,32 +1,30 @@
 #!/usr/bin/env node
-import { readFileSync, writeFileSync, existsSync } from 'fs'
+// Usage: node scripts/gen-token.js <owner_username> <project_label> [<project_label> ...]
+// Creates project rows owned by the given user, prints the bearer tokens.
+
 import { randomBytes } from 'crypto'
-import { join, dirname } from 'path'
-import { fileURLToPath } from 'url'
+import { q, q1, pool } from '../db.js'
 
-const __dirname = dirname(fileURLToPath(import.meta.url))
-const tokensPath = join(__dirname, '..', 'tokens.json')
-
-const labels = process.argv.slice(2)
-if (labels.length === 0) {
-  console.error('usage: node scripts/gen-token.js <label1> [label2 ...]')
+const [, , username, ...labels] = process.argv
+if (!username || labels.length === 0) {
+  console.error('usage: node scripts/gen-token.js <owner_username> <label1> [label2 ...]')
   process.exit(1)
 }
 
-let data = { tokens: [] }
-if (existsSync(tokensPath)) {
-  try { data = JSON.parse(readFileSync(tokensPath, 'utf8')) } catch {}
-  if (!Array.isArray(data.tokens)) data.tokens = []
+const owner = await q1('SELECT id FROM users WHERE username = ?', [username])
+if (!owner) {
+  console.error(`user "${username}" not found — create with scripts/set-password.js first`)
+  process.exit(1)
 }
 
-for (const label of labels) {
-  const safe = label.replace(/[^a-z0-9_-]/gi, '')
-  if (!safe) { console.error(`skip "${label}": invalid label`); continue }
-  if (data.tokens.find(t => t.label === safe)) { console.error(`skip "${safe}": already exists`); continue }
+for (const raw of labels) {
+  const label = raw.replace(/[^A-Za-z0-9_-]/g, '')
+  if (!label) { console.error(`skip "${raw}": invalid label`); continue }
+  const existing = await q1('SELECT token FROM projects WHERE label = ?', [label])
+  if (existing) { console.error(`skip "${label}": already exists (token: ${existing.token})`); continue }
   const token = randomBytes(24).toString('hex')
-  data.tokens.push({ label: safe, token, created_at: Date.now() })
-  console.log(`${safe}: ${token}`)
+  await q('INSERT INTO projects (user_id, label, token) VALUES (?, ?, ?)', [owner.id, label, token])
+  console.log(`${label}: ${token}`)
 }
 
-writeFileSync(tokensPath, JSON.stringify(data, null, 2) + '\n')
-console.log(`\nsaved ${tokensPath}`)
+await pool.end()

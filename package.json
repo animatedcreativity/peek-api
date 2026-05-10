@@ -1,16 +1,20 @@
 {
   "name": "peek-api",
-  "version": "0.1.0",
-  "description": "Token-authed HTTP API for browser screenshots + scripted interactions, powered by Playwright.",
+  "version": "0.2.0",
+  "description": "Token-authed HTTP API for browser screenshots + scripted interactions, with a private web UI for browsing and triggering runs. Powered by Playwright + MySQL.",
   "type": "module",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "gen-token": "node scripts/gen-token.js"
+    "migrate": "node scripts/migrate.js",
+    "gen-token": "node scripts/gen-token.js",
+    "set-password": "node scripts/set-password.js"
   },
   "dependencies": {
     "express": "^5.0.0",
-    "playwright": "^1.45.0"
+    "mysql2": "^3.11.0",
+    "playwright": "^1.45.0",
+    "socks-proxy-agent": "^10.0.0"
   },
   "engines": {
     "node": ">=20"

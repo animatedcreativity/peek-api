@@ -1,8 +1,22 @@
 import express from 'express'
 import { chromium, devices } from 'playwright'
-import { readFileSync } from 'fs'
-import { fileURLToPath } from 'url'
-import { dirname, join } from 'path'
+import { rename, mkdir, readFile, rmdir, writeFile, unlink } from 'fs/promises'
+import { fileURLToPath, URL as NodeURL } from 'url'
+import { dirname, join, extname } from 'path'
+import { tmpdir } from 'os'
+import { randomBytes } from 'crypto'
+import https from 'https'
+import http from 'http'
+import { SocksProxyAgent } from 'socks-proxy-agent'
+
+import { pool, q, q1 } from './db.js'
+import {
+  hashPassword, verifyPassword, createSession, destroySession,
+  loadSessionUser, readSessionCookie, setSessionCookie, clearSessionCookie,
+  requireUser,
+} from './auth.js'
+import { newRunId, ensureRunsDir, persistRun, listRuns, getRun, deleteRun } from './runs.js'
+import { renderLogin, renderTimeline, renderRun, renderNew, renderProjects } from './ui.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const PORT = process.env.PORT ? Number(process.env.PORT) : 3040
@@ -10,27 +24,97 @@ const HOST = process.env.HOST || '127.0.0.1'
 const MAX_CONCURRENT = Number(process.env.MAX_CONCURRENT || 3)
 const NAV_TIMEOUT_MS = Number(process.env.NAV_TIMEOUT_MS || 30000)
 const ACTION_TIMEOUT_MS = Number(process.env.ACTION_TIMEOUT_MS || 10000)
+const RUNS_DIR = process.env.RUNS_DIR || join(__dirname, 'runs')
+// Outbound egress proxy for chromium. When set, target sites see the proxy's IP
+// rather than the host running peek-api. Defaults to a loopback SOCKS5 endpoint;
+// set PROXY_URL= (empty) to disable.
+const PROXY_URL = process.env.PROXY_URL ?? 'socks5://127.0.0.1:1080'
 
-// --- token loading ---
-const tokensPath = join(__dirname, 'tokens.json')
-let tokens = []
-try {
-  tokens = JSON.parse(readFileSync(tokensPath, 'utf8')).tokens || []
-} catch (e) {
-  console.error(`failed to read ${tokensPath}: ${e.message}`)
-  console.error('run: npm run gen-token <label>')
-  process.exit(1)
+await ensureRunsDir(RUNS_DIR)
+
+// --- token cache (project tokens live in MySQL) ---
+let tokenIndex = new Map()
+async function loadTokens() {
+  const rows = await q('SELECT id, label, token FROM projects')
+  tokenIndex = new Map(rows.map(r => [r.token, { id: r.id, label: r.label }]))
 }
-const tokenIndex = new Map(tokens.map(t => [t.token, t]))
+await loadTokens()
+// refresh occasionally so newly-added project tokens become valid without restart
+setInterval(() => loadTokens().catch(e => console.error('token reload failed:', e.message)), 30_000)
+
+// Download a URL through the configured SOCKS proxy (if any), with redirect + size + timeout caps.
+// Used by the upload step so files fed into pages also exit via the proxy.
+const UPLOAD_MAX_BYTES = Number(process.env.UPLOAD_MAX_BYTES || 25 * 1024 * 1024)
+const UPLOAD_TIMEOUT_MS = Number(process.env.UPLOAD_TIMEOUT_MS || 20000)
+const UPLOAD_MAX_REDIRECTS = 4
+async function downloadThroughProxy(targetUrl, hops = 0) {
+  if (hops > UPLOAD_MAX_REDIRECTS) throw new Error('upload: too many redirects')
+  const u = new NodeURL(targetUrl)
+  if (u.protocol !== 'https:' && u.protocol !== 'http:') throw new Error('upload.url must be http(s)')
+  const isHttps = u.protocol === 'https:'
+  const lib = isHttps ? https : http
+  const opts = {
+    method: 'GET',
+    hostname: u.hostname,
+    port: u.port || (isHttps ? 443 : 80),
+    path: (u.pathname || '/') + (u.search || ''),
+    headers: { 'user-agent': 'peek-api/0.2 upload-fetcher', accept: '*/*' },
+    timeout: UPLOAD_TIMEOUT_MS,
+  }
+  if (PROXY_URL && /^socks/i.test(PROXY_URL)) opts.agent = new SocksProxyAgent(PROXY_URL)
+  return new Promise((resolve, reject) => {
+    const req = lib.request(opts, (res) => {
+      const code = res.statusCode || 0
+      if (code >= 300 && code < 400 && res.headers.location) {
+        res.resume()
+        const next = new NodeURL(res.headers.location, targetUrl).toString()
+        return downloadThroughProxy(next, hops + 1).then(resolve, reject)
+      }
+      if (code !== 200) {
+        res.resume()
+        return reject(new Error('upload fetch HTTP ' + code))
+      }
+      const chunks = []
+      let total = 0
+      res.on('data', (c) => {
+        total += c.length
+        if (total > UPLOAD_MAX_BYTES) {
+          req.destroy(new Error(`upload exceeds UPLOAD_MAX_BYTES (${UPLOAD_MAX_BYTES})`))
+          return
+        }
+        chunks.push(c)
+      })
+      res.on('end', () => resolve({ buffer: Buffer.concat(chunks), mime: res.headers['content-type'] || 'application/octet-stream' }))
+      res.on('error', reject)
+    })
+    req.on('timeout', () => { req.destroy(new Error('upload fetch timeout')) })
+    req.on('error', reject)
+    req.end()
+  })
+}
+
+const MIME_EXT = { 'image/png': '.png', 'image/jpeg': '.jpg', 'image/jpg': '.jpg', 'image/webp': '.webp', 'image/gif': '.gif', 'image/svg+xml': '.svg', 'application/pdf': '.pdf' }
+function pickUploadExt(srcUrl, mime) {
+  try {
+    const path = new NodeURL(srcUrl).pathname
+    const ext = extname(path).toLowerCase()
+    if (ext && /^\.[a-z0-9]{1,8}$/.test(ext)) return ext
+  } catch {}
+  const baseMime = String(mime || '').split(';')[0].trim().toLowerCase()
+  return MIME_EXT[baseMime] || '.bin'
+}
 
 // --- shared browser ---
 let browser
 async function getBrowser() {
   if (browser && browser.isConnected()) return browser
-  browser = await chromium.launch({
+  const launchOpts = {
     headless: true,
     args: ['--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu', '--disable-software-rasterizer'],
-  })
+  }
+  if (PROXY_URL) launchOpts.proxy = { server: PROXY_URL }
+  browser = await chromium.launch(launchOpts)
+  console.log(`browser launched${PROXY_URL ? ` (egress via ${PROXY_URL})` : ' (direct egress)'}`)
   browser.on('disconnected', () => { browser = null })
   return browser
 }
@@ -54,8 +138,11 @@ function releaseSlot() {
 function resolveViewport(spec) {
   if (!spec) return { viewport: { width: 1280, height: 800 }, deviceScaleFactor: 1, isMobile: false, hasTouch: false, userAgent: undefined }
   if (typeof spec === 'string') {
+    // accept "1280x800"
+    const m = /^(\d+)\s*[x×]\s*(\d+)$/i.exec(spec.trim())
+    if (m) return { viewport: { width: Number(m[1]), height: Number(m[2]) }, deviceScaleFactor: 1, isMobile: false, hasTouch: false, userAgent: undefined }
     const dev = devices[spec]
-    if (!dev) throw new Error(`unknown device preset: ${spec} (try "iPhone 14", "Pixel 7", "iPad Pro 11", or pass a {width,height} object)`)
+    if (!dev) throw new Error(`unknown device preset: ${spec} (try "iPhone 14", "Pixel 7", "iPad Pro 11", or pass a {width,height} object or "1280x800")`)
     return { viewport: dev.viewport, deviceScaleFactor: dev.deviceScaleFactor, isMobile: dev.isMobile, hasTouch: dev.hasTouch, userAgent: dev.userAgent }
   }
   return {
@@ -67,20 +154,31 @@ function resolveViewport(spec) {
   }
 }
 
-// --- core: open page, run a sequence of steps, capture screenshot ---
-async function runJob({ url, viewport, fullPage = false, format = 'png', quality, steps = [], waitFor }) {
+async function runJob({ url, viewport, fullPage = false, format = 'png', quality, steps = [], waitFor, recordVideo = false, runId, cookies = null }) {
   await acquireSlot()
   let context, page
+  let videoFinalPath = null
+  const uploadTmpFiles = []
   try {
     const b = await getBrowser()
     const v = resolveViewport(viewport)
-    context = await b.newContext({
+    const ctxOpts = {
       viewport: v.viewport,
       deviceScaleFactor: v.deviceScaleFactor,
       isMobile: v.isMobile,
       hasTouch: v.hasTouch,
       userAgent: v.userAgent,
-    })
+    }
+    if (recordVideo && runId) {
+      const videoDir = join(RUNS_DIR, runId.slice(0, 2), runId, '_video_tmp')
+      await mkdir(videoDir, { recursive: true })
+      ctxOpts.recordVideo = { dir: videoDir, size: v.viewport }
+    }
+    context = await b.newContext(ctxOpts)
+    if (Array.isArray(cookies) && cookies.length) {
+      // Pass through to Playwright; it requires {url} OR {domain,path} per cookie.
+      await context.addCookies(cookies)
+    }
     page = await context.newPage()
     page.setDefaultTimeout(ACTION_TIMEOUT_MS)
     page.setDefaultNavigationTimeout(NAV_TIMEOUT_MS)
@@ -97,26 +195,43 @@ async function runJob({ url, viewport, fullPage = false, format = 'png', quality
     }
 
     for (const step of steps) {
-      await runStep(page, step)
+      await runStep(page, step, { uploadTmpFiles })
     }
 
-    const screenshotOpts = { fullPage, type: format === 'jpeg' ? 'jpeg' : 'png' }
-    if (format === 'jpeg' && quality) screenshotOpts.quality = Number(quality)
+    let out
     if (format === 'pdf') {
       const pdf = await page.pdf({ printBackground: true })
-      return { buffer: pdf, mime: 'application/pdf' }
+      out = { buffer: pdf, mime: 'application/pdf' }
+    } else {
+      const screenshotOpts = { fullPage, type: format === 'jpeg' ? 'jpeg' : 'png' }
+      if (format === 'jpeg' && quality) screenshotOpts.quality = Number(quality)
+      const buf = await page.screenshot(screenshotOpts)
+      out = { buffer: buf, mime: format === 'jpeg' ? 'image/jpeg' : 'image/png' }
     }
-    const buf = await page.screenshot(screenshotOpts)
-    return { buffer: buf, mime: format === 'jpeg' ? 'image/jpeg' : 'image/png' }
+
+    if (recordVideo && page.video && runId) {
+      const v = page.video()
+      // close page first so the video file is finalized
+      await page.close(); page = null
+      const tmpPath = await v.path()
+      const finalDir = join(RUNS_DIR, runId.slice(0, 2), runId)
+      await mkdir(finalDir, { recursive: true })
+      videoFinalPath = join(finalDir, 'video.webm')
+      await rename(tmpPath, videoFinalPath)
+      try { await rmdir(join(finalDir, '_video_tmp')) } catch {}
+      out.videoPath = videoFinalPath
+    }
+    try { out.responseCookies = await context.cookies() } catch {}
+    return out
   } finally {
     try { await page?.close() } catch {}
     try { await context?.close() } catch {}
+    for (const p of uploadTmpFiles) { try { await unlink(p) } catch {} }
     releaseSlot()
   }
 }
 
-// --- per-step actions inside an /interact sequence ---
-async function runStep(page, step) {
+async function runStep(page, step, ctx = {}) {
   switch (step.action) {
     case 'goto':
       await page.goto(step.url, { waitUntil: step.waitUntil || 'load' })
@@ -167,6 +282,17 @@ async function runStep(page, step) {
     case 'eval':
       await page.evaluate(step.script)
       break
+    case 'upload': {
+      if (!step.selector) throw new Error('upload: selector required')
+      if (!step.url) throw new Error('upload: url required')
+      const { buffer, mime } = await downloadThroughProxy(step.url)
+      const ext = pickUploadExt(step.url, mime)
+      const tmpPath = join(tmpdir(), 'peek-upload-' + randomBytes(6).toString('hex') + ext)
+      await writeFile(tmpPath, buffer)
+      if (ctx.uploadTmpFiles) ctx.uploadTmpFiles.push(tmpPath)
+      await page.setInputFiles(step.selector, tmpPath)
+      break
+    }
     default:
       throw new Error(`unknown step.action: ${step.action}`)
   }
@@ -174,55 +300,254 @@ async function runStep(page, step) {
 
 // --- HTTP layer ---
 const app = express()
+app.disable('x-powered-by')
+app.set('trust proxy', 1)
 app.use(express.json({ limit: '512kb' }))
+app.use(express.urlencoded({ extended: false, limit: '512kb' }))
 
+// JSON API token auth
 function authReq(req, res, next) {
   const tok = req.headers.authorization?.replace(/^Bearer\s+/i, '') || req.query.token || req.body?.token
   if (!tok) return res.status(401).json({ error: 'missing token' })
   const t = tokenIndex.get(String(tok))
   if (!t) return res.status(403).json({ error: 'invalid token' })
-  req.tokenLabel = t.label
+  req.project = t
   next()
 }
 
 app.get('/health', (req, res) => res.json({ ok: true, in_flight: inFlight, queued: queue.length, max: MAX_CONCURRENT }))
-
 app.get('/devices', (req, res) => res.json({ devices: Object.keys(devices) }))
 
-app.post('/screenshot', authReq, async (req, res) => {
+async function handleRun(req, res, kind) {
+  const { url, viewport, fullPage, format, quality, waitFor, recordVideo, cookies } = req.body || {}
+  const steps = kind === 'interact' ? (req.body?.steps || []) : []
+  if (!url) return res.status(400).json({ error: 'url is required' })
+  if (kind === 'interact' && !Array.isArray(req.body?.steps)) return res.status(400).json({ error: 'steps array required' })
+  if (cookies !== undefined && !Array.isArray(cookies)) return res.status(400).json({ error: 'cookies must be an array' })
+  const runId = newRunId()
+  const startedAt = Date.now()
+  let out, status = 'ok', error = null
   try {
-    const { url, viewport, fullPage, format, quality, waitFor } = req.body || {}
-    if (!url) return res.status(400).json({ error: 'url is required' })
-    const out = await runJob({ url, viewport, fullPage, format, quality, waitFor })
-    res.set('Content-Type', out.mime).send(out.buffer)
+    out = await runJob({ url, viewport, fullPage, format, quality, waitFor, steps, recordVideo: !!recordVideo, runId, cookies })
   } catch (e) {
-    res.status(500).json({ error: e.message, stack: process.env.NODE_ENV === 'production' ? undefined : e.stack })
+    status = 'error'; error = e.message
   }
+  await persistRun(RUNS_DIR, {
+    id: runId,
+    projectId: req.project.id,
+    kind,
+    url,
+    viewport,
+    format,
+    fullPage: !!fullPage,
+    steps: kind === 'interact' ? steps : null,
+    status,
+    error,
+    source: 'api',
+    startedAt,
+    durationMs: Date.now() - startedAt,
+  }, out).catch(e => console.error('persistRun failed:', e.message))
+
+  if (status === 'error') return res.status(500).json({ error, run_id: runId })
+  res.set('X-Peek-Run-Id', runId).set('Content-Type', out.mime)
+  if (out.responseCookies?.length) {
+    // Base64-encode JSON so Set-Cookie-style values + unicode survive HTTP header constraints.
+    const encoded = Buffer.from(JSON.stringify(out.responseCookies)).toString('base64')
+    res.set('X-Peek-Cookies', encoded)
+  }
+  res.send(out.buffer)
+}
+
+app.post('/screenshot', authReq, (req, res) => handleRun(req, res, 'screenshot'))
+app.post('/interact', authReq, (req, res) => handleRun(req, res, 'interact'))
+
+// --- web UI ---
+app.get('/login', async (req, res) => {
+  res.setHeader('Content-Type', 'text/html; charset=utf-8')
+  res.send(renderLogin({ next: req.query.next }))
 })
 
-app.post('/interact', authReq, async (req, res) => {
-  try {
-    const { url, viewport, steps, fullPage, format, quality, waitFor } = req.body || {}
-    if (!Array.isArray(steps)) return res.status(400).json({ error: 'steps array required' })
-    const out = await runJob({ url, viewport, fullPage, format, quality, waitFor, steps })
-    res.set('Content-Type', out.mime).send(out.buffer)
-  } catch (e) {
-    res.status(500).json({ error: e.message })
+app.post('/login', async (req, res) => {
+  const { username, password, next } = req.body || {}
+  const user = await q1('SELECT id, username, password_hash FROM users WHERE username = ?', [username])
+  if (!user || !verifyPassword(password || '', user.password_hash)) {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8')
+    return res.status(401).send(renderLogin({ error: 'Invalid username or password.', next }))
   }
+  const sess = await createSession(user.id)
+  setSessionCookie(res, sess.id, sess.expires)
+  const dest = typeof next === 'string' && next.startsWith('/') ? next : '/'
+  res.redirect(dest)
+})
+
+app.get('/logout', async (req, res) => {
+  const sid = readSessionCookie(req)
+  await destroySession(sid)
+  clearSessionCookie(res)
+  res.redirect('/login')
+})
+
+app.get('/runs.json', requireUser, async (req, res) => {
+  const projectId = req.query.project ? Number(req.query.project) : null
+  const runs = await listRuns({ projectId, limit: 200 })
+  const allowedProjectIds = new Set(
+    (await q('SELECT id FROM projects WHERE user_id = ?', [req.user.id])).map(p => p.id),
+  )
+  const filtered = runs.filter(r => allowedProjectIds.has(r.project_id))
+  res.json({ runs: filtered })
+})
+
+app.get('/', requireUser, async (req, res) => {
+  const projectId = req.query.project ? Number(req.query.project) : null
+  const [runs, projects] = await Promise.all([
+    listRuns({ projectId, limit: 60 }),
+    q('SELECT id, label FROM projects ORDER BY label'),
+  ])
+  res.setHeader('Content-Type', 'text/html; charset=utf-8')
+  res.send(renderTimeline({ user: req.user, runs, projects, filter: projectId }))
+})
+
+app.get('/runs/:id', requireUser, async (req, res) => {
+  const run = await getRun(req.params.id)
+  if (!run) return res.status(404).send('not found')
+  res.setHeader('Content-Type', 'text/html; charset=utf-8')
+  res.send(renderRun({ user: req.user, run }))
+})
+
+app.get('/runs/:id/file', requireUser, async (req, res) => {
+  const run = await getRun(req.params.id)
+  if (!run || !run.output_path) return res.status(404).send('not found')
+  res.setHeader('Content-Type', run.output_mime || 'application/octet-stream')
+  res.sendFile(join(RUNS_DIR, run.output_path))
+})
+
+app.get('/runs/:id/video', requireUser, async (req, res) => {
+  const run = await getRun(req.params.id)
+  if (!run || !run.video_path) return res.status(404).send('not found')
+  res.setHeader('Content-Type', 'video/webm')
+  res.sendFile(join(RUNS_DIR, run.video_path))
+})
+
+app.get('/new', requireUser, async (req, res) => {
+  const projects = await q('SELECT id, label FROM projects WHERE user_id = ? ORDER BY label', [req.user.id])
+  const recentUrls = await q(
+    `SELECT project_id, url, MAX(started_at) AS last_at
+       FROM runs
+      WHERE url IS NOT NULL AND project_id IN (SELECT id FROM projects WHERE user_id = ?)
+      GROUP BY project_id, url
+      ORDER BY last_at DESC
+      LIMIT 200`,
+    [req.user.id],
+  )
+  const urlsByProject = {}
+  for (const r of recentUrls) {
+    (urlsByProject[r.project_id] ||= []).push(r.url)
+  }
+  res.setHeader('Content-Type', 'text/html; charset=utf-8')
+  res.send(renderNew({ user: req.user, projects, urlsByProject }))
+})
+
+app.post('/new', requireUser, async (req, res) => {
+  const projects = await q('SELECT id, label, token FROM projects ORDER BY label')
+  const project = projects.find(p => String(p.id) === String(req.body.project_id))
+  if (!project) {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8')
+    return res.status(400).send(renderNew({ user: req.user, projects, error: 'pick a project', defaults: req.body }))
+  }
+  const kind = req.body.kind === 'interact' ? 'interact' : 'screenshot'
+  const url = req.body.url
+  let viewport = req.body.viewport?.trim() || null
+  const format = ['png', 'jpeg', 'pdf'].includes(req.body.format) ? req.body.format : 'png'
+  const fullPage = req.body.full_page === '1'
+  const recordVideo = req.body.record_video === '1'
+  let waitFor = req.body.wait_for?.trim()
+  if (waitFor && /^\d+$/.test(waitFor)) waitFor = Number(waitFor)
+  else if (!waitFor) waitFor = undefined
+  let steps = []
+  if (kind === 'interact') {
+    try { steps = req.body.steps ? JSON.parse(req.body.steps) : [] } catch (e) {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8')
+      return res.status(400).send(renderNew({ user: req.user, projects, error: 'steps must be valid JSON: ' + e.message, defaults: req.body }))
+    }
+    if (!Array.isArray(steps)) {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8')
+      return res.status(400).send(renderNew({ user: req.user, projects, error: 'steps must be a JSON array', defaults: req.body }))
+    }
+  }
+
+  const runId = newRunId()
+  const startedAt = Date.now()
+  let out, status = 'ok', error = null
+  try {
+    out = await runJob({ url, viewport, fullPage, format, waitFor, steps, recordVideo, runId })
+  } catch (e) { status = 'error'; error = e.message }
+  await persistRun(RUNS_DIR, {
+    id: runId, projectId: project.id, kind, url, viewport, format, fullPage,
+    steps: kind === 'interact' ? steps : null,
+    status, error, source: 'ui', startedAt, durationMs: Date.now() - startedAt,
+  }, out).catch(e => console.error('persistRun failed:', e.message))
+  res.redirect(`/runs/${runId}`)
+})
+
+app.get('/projects', requireUser, async (req, res) => {
+  const projects = await q('SELECT id, label, token, created_at FROM projects ORDER BY created_at DESC')
+  res.setHeader('Content-Type', 'text/html; charset=utf-8')
+  res.send(renderProjects({ user: req.user, projects }))
+})
+
+app.post('/projects', requireUser, async (req, res) => {
+  const label = String(req.body.label || '').replace(/[^A-Za-z0-9_-]/g, '')
+  const projects = await q('SELECT id, label, token, created_at FROM projects ORDER BY created_at DESC')
+  if (!label) {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8')
+    return res.status(400).send(renderProjects({ user: req.user, projects, error: 'label required (letters, digits, _ and -)' }))
+  }
+  const token = randomBytes(24).toString('hex')
+  try {
+    await q('INSERT INTO projects (user_id, label, token) VALUES (?, ?, ?)', [req.user.id, label, token])
+  } catch (e) {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8')
+    return res.status(400).send(renderProjects({ user: req.user, projects, error: e.code === 'ER_DUP_ENTRY' ? `project "${label}" already exists` : e.message }))
+  }
+  await loadTokens()
+  const fresh = await q('SELECT id, label, token, created_at FROM projects ORDER BY created_at DESC')
+  res.setHeader('Content-Type', 'text/html; charset=utf-8')
+  res.send(renderProjects({ user: req.user, projects: fresh, justCreated: { label, token } }))
+})
+
+app.post('/runs/:id/delete', requireUser, async (req, res) => {
+  const ok = await deleteRun(RUNS_DIR, req.user.id, req.params.id)
+  if (!ok) return res.status(404).send('not found')
+  if ((req.get('accept') || '').includes('application/json')) return res.status(204).end()
+  res.redirect(req.get('referer') || '/')
+})
+
+app.post('/projects/:id/delete', requireUser, async (req, res) => {
+  await q('DELETE FROM projects WHERE id = ? AND user_id = ?', [req.params.id, req.user.id])
+  await loadTokens()
+  res.redirect('/projects')
+})
+
+app.use((err, req, res, _next) => {
+  console.error('unhandled:', err)
+  if (res.headersSent) return
+  res.status(500).json({ error: err.message })
 })
 
 app.listen(PORT, HOST, () => {
-  console.log(`peek-api listening on ${HOST}:${PORT} (max ${MAX_CONCURRENT} concurrent jobs)`)
+  console.log(`peek-api listening on ${HOST}:${PORT} (max ${MAX_CONCURRENT} concurrent jobs, runs in ${RUNS_DIR})`)
 })
 
-// pre-warm browser
 getBrowser().then(() => console.log('browser ready')).catch(e => console.error('browser launch failed:', e.message))
 
-// graceful shutdown
 const shutdown = async () => {
   console.log('shutting down…')
   try { await browser?.close() } catch {}
+  try { await pool.end() } catch {}
   process.exit(0)
 }
 process.on('SIGTERM', shutdown)
 process.on('SIGINT', shutdown)
+
+// expose hashPassword for set-password script
+export { hashPassword }
