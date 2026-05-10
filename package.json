@@ -1,0 +1,23 @@
+{
+  "name": "peek-api",
+  "version": "0.1.0",
+  "description": "Token-authed HTTP API for browser screenshots + scripted interactions, powered by Playwright.",
+  "type": "module",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "gen-token": "node scripts/gen-token.js"
+  },
+  "dependencies": {
+    "express": "^5.0.0",
+    "playwright": "^1.45.0"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/animatedcreativity/peek-api.git"
+  }
+}
