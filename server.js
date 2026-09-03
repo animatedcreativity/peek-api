@@ -17,6 +17,7 @@ import {
 } from './auth.js'
 import { newRunId, ensureRunsDir, persistRun, listRuns, getRun, deleteRun } from './runs.js'
 import { renderLogin, renderTimeline, renderRun, renderNew, renderProjects } from './ui.js'
+import { mountMcp } from './mcp.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const PORT = process.env.PORT ? Number(process.env.PORT) : 3040
@@ -24,6 +25,9 @@ const HOST = process.env.HOST || '127.0.0.1'
 const MAX_CONCURRENT = Number(process.env.MAX_CONCURRENT || 3)
 const NAV_TIMEOUT_MS = Number(process.env.NAV_TIMEOUT_MS || 30000)
 const ACTION_TIMEOUT_MS = Number(process.env.ACTION_TIMEOUT_MS || 10000)
+// Heavy pages (canvas, 3D, large image preload) need a longer screenshot budget than
+// the default 10s action timeout — chromium has to reach a paintable steady state.
+const SCREENSHOT_TIMEOUT_MS = Number(process.env.SCREENSHOT_TIMEOUT_MS || 30000)
 const RUNS_DIR = process.env.RUNS_DIR || join(__dirname, 'runs')
 // Outbound egress proxy for chromium. When set, target sites see the proxy's IP
 // rather than the host running peek-api. Defaults to a loopback SOCKS5 endpoint;
@@ -134,6 +138,92 @@ function releaseSlot() {
   if (next) { inFlight++; next() }
 }
 
+// --- persistent browser sessions ---
+const SESSION_IDLE_MS = Number(process.env.SESSION_IDLE_MS || 30 * 60 * 1000)
+const SESSION_HARD_TTL_MS = Number(process.env.SESSION_HARD_TTL_MS || 8 * 60 * 60 * 1000)
+// Per-request wall-clock budget. Must be below the fronting CDN's idle timeout
+// (Cloudflare free is ~100s) so we 504 cleanly before they 502 the response.
+const REQUEST_HARD_TIMEOUT_MS = Number(process.env.REQUEST_HARD_TIMEOUT_MS || 75000)
+const sessions = new Map()
+
+// Async mutex: serialize runs that target the same session so concurrent
+// /screenshot calls don't race on the same page.
+function makeMutex() {
+  let chain = Promise.resolve()
+  return async (fn) => {
+    let release
+    const next = new Promise(r => { release = r })
+    const prev = chain
+    chain = next
+    try { await prev } catch {}
+    try { return await fn() } finally { release() }
+  }
+}
+
+async function reapSessions() {
+  const now = Date.now()
+  for (const [id, s] of sessions) {
+    const expired = now > s.expiresAt || (now - s.lastUsedAt) > SESSION_IDLE_MS
+    if (expired) {
+      sessions.delete(id)
+      try { await s.context?.close() } catch {}
+    }
+  }
+}
+setInterval(() => { reapSessions().catch(e => console.error('session reap failed:', e.message)) }, 60_000)
+
+async function createBrowserSession({ project, viewport, cookies, localStorage }) {
+  const b = await getBrowser()
+  const v = resolveViewport(viewport)
+  const ctxOpts = {
+    viewport: v.viewport,
+    deviceScaleFactor: v.deviceScaleFactor,
+    isMobile: v.isMobile,
+    hasTouch: v.hasTouch,
+    userAgent: v.userAgent,
+  }
+  if (Array.isArray(localStorage) && localStorage.length) {
+    const byOrigin = new Map()
+    for (const item of localStorage) {
+      if (!item || !item.origin || !item.key) continue
+      if (!byOrigin.has(item.origin)) byOrigin.set(item.origin, [])
+      byOrigin.get(item.origin).push({ name: item.key, value: String(item.value ?? '') })
+    }
+    ctxOpts.storageState = {
+      cookies: [],
+      origins: Array.from(byOrigin, ([origin, ls]) => ({ origin, localStorage: ls })),
+    }
+  }
+  const context = await b.newContext(ctxOpts)
+  if (Array.isArray(cookies) && cookies.length) await context.addCookies(cookies)
+  const page = await context.newPage()
+  page.setDefaultTimeout(ACTION_TIMEOUT_MS)
+  page.setDefaultNavigationTimeout(NAV_TIMEOUT_MS)
+  const id = randomBytes(16).toString('hex')
+  const now = Date.now()
+  const session = {
+    id,
+    context,
+    page,
+    projectId: project.id,
+    viewportSpec: viewport ?? null,
+    createdAt: now,
+    lastUsedAt: now,
+    expiresAt: now + SESSION_HARD_TTL_MS,
+    withLock: makeMutex(),
+  }
+  sessions.set(id, session)
+  return session
+}
+
+async function closeBrowserSession(id) {
+  const s = sessions.get(id)
+  if (!s) return false
+  sessions.delete(id)
+  try { await s.context.close() } catch {}
+  return true
+}
+
 // --- viewport resolution ---
 function resolveViewport(spec) {
   if (!spec) return { viewport: { width: 1280, height: 800 }, deviceScaleFactor: 1, isMobile: false, hasTouch: false, userAgent: undefined }
@@ -154,34 +244,59 @@ function resolveViewport(spec) {
   }
 }
 
-async function runJob({ url, viewport, fullPage = false, format = 'png', quality, steps = [], waitFor, recordVideo = false, runId, cookies = null }) {
+async function runJob({ url, viewport, fullPage = false, format = 'png', quality, steps = [], waitFor, recordVideo = false, runId, cookies = null, localStorage = null, session = null, httpCredentials = null }) {
   await acquireSlot()
-  let context, page
+  let context, page, ownsContext = false
   let videoFinalPath = null
   const uploadTmpFiles = []
   try {
-    const b = await getBrowser()
-    const v = resolveViewport(viewport)
-    const ctxOpts = {
-      viewport: v.viewport,
-      deviceScaleFactor: v.deviceScaleFactor,
-      isMobile: v.isMobile,
-      hasTouch: v.hasTouch,
-      userAgent: v.userAgent,
+    if (session) {
+      // Reuse the persistent context + page from the session. Caller may set
+      // `url` to navigate, or omit it to keep current page state.
+      // recordVideo is ignored in session mode (Playwright requires recordVideo
+      // to be set at context creation time).
+      context = session.context
+      page = session.page
+    } else {
+      ownsContext = true
+      const b = await getBrowser()
+      const v = resolveViewport(viewport)
+      const ctxOpts = {
+        viewport: v.viewport,
+        deviceScaleFactor: v.deviceScaleFactor,
+        isMobile: v.isMobile,
+        hasTouch: v.hasTouch,
+        userAgent: v.userAgent,
+      }
+      if (recordVideo && runId) {
+        const videoDir = join(RUNS_DIR, runId.slice(0, 2), runId, '_video_tmp')
+        await mkdir(videoDir, { recursive: true })
+        ctxOpts.recordVideo = { dir: videoDir, size: v.viewport }
+      }
+      if (Array.isArray(localStorage) && localStorage.length) {
+        // Group inbound items by origin so Playwright can pre-seed each origin's
+        // localStorage at context creation (no manual navigation required).
+        const byOrigin = new Map()
+        for (const item of localStorage) {
+          if (!item || !item.origin || !item.key) continue
+          if (!byOrigin.has(item.origin)) byOrigin.set(item.origin, [])
+          byOrigin.get(item.origin).push({ name: item.key, value: String(item.value ?? '') })
+        }
+        ctxOpts.storageState = {
+          cookies: [],
+          origins: Array.from(byOrigin, ([origin, ls]) => ({ origin, localStorage: ls })),
+        }
+      }
+      if (httpCredentials && httpCredentials.username) ctxOpts.httpCredentials = { username: String(httpCredentials.username), password: String(httpCredentials.password ?? '') }
+      context = await b.newContext(ctxOpts)
+      if (Array.isArray(cookies) && cookies.length) {
+        // Pass through to Playwright; it requires {url} OR {domain,path} per cookie.
+        await context.addCookies(cookies)
+      }
+      page = await context.newPage()
+      page.setDefaultTimeout(ACTION_TIMEOUT_MS)
+      page.setDefaultNavigationTimeout(NAV_TIMEOUT_MS)
     }
-    if (recordVideo && runId) {
-      const videoDir = join(RUNS_DIR, runId.slice(0, 2), runId, '_video_tmp')
-      await mkdir(videoDir, { recursive: true })
-      ctxOpts.recordVideo = { dir: videoDir, size: v.viewport }
-    }
-    context = await b.newContext(ctxOpts)
-    if (Array.isArray(cookies) && cookies.length) {
-      // Pass through to Playwright; it requires {url} OR {domain,path} per cookie.
-      await context.addCookies(cookies)
-    }
-    page = await context.newPage()
-    page.setDefaultTimeout(ACTION_TIMEOUT_MS)
-    page.setDefaultNavigationTimeout(NAV_TIMEOUT_MS)
 
     if (url) {
       await page.goto(url, { waitUntil: 'load' })
@@ -203,13 +318,19 @@ async function runJob({ url, viewport, fullPage = false, format = 'png', quality
       const pdf = await page.pdf({ printBackground: true })
       out = { buffer: pdf, mime: 'application/pdf' }
     } else {
-      const screenshotOpts = { fullPage, type: format === 'jpeg' ? 'jpeg' : 'png' }
+      const screenshotOpts = {
+        fullPage,
+        type: format === 'jpeg' ? 'jpeg' : 'png',
+        animations: 'disabled',
+        caret: 'hide',
+        timeout: SCREENSHOT_TIMEOUT_MS,
+      }
       if (format === 'jpeg' && quality) screenshotOpts.quality = Number(quality)
       const buf = await page.screenshot(screenshotOpts)
       out = { buffer: buf, mime: format === 'jpeg' ? 'image/jpeg' : 'image/png' }
     }
 
-    if (recordVideo && page.video && runId) {
+    if (ownsContext && recordVideo && page.video && runId) {
       const v = page.video()
       // close page first so the video file is finalized
       await page.close(); page = null
@@ -221,11 +342,25 @@ async function runJob({ url, viewport, fullPage = false, format = 'png', quality
       try { await rmdir(join(finalDir, '_video_tmp')) } catch {}
       out.videoPath = videoFinalPath
     }
-    try { out.responseCookies = await context.cookies() } catch {}
+    try {
+      const state = await context.storageState()
+      out.responseCookies = state.cookies || []
+      const flat = []
+      for (const o of state.origins || []) {
+        for (const item of o.localStorage || []) {
+          flat.push({ origin: o.origin, key: item.name, value: item.value })
+        }
+      }
+      out.responseLocalStorage = flat
+    } catch {}
     return out
   } finally {
-    try { await page?.close() } catch {}
-    try { await context?.close() } catch {}
+    if (ownsContext) {
+      try { await page?.close() } catch {}
+      try { await context?.close() } catch {}
+    } else if (session) {
+      session.lastUsedAt = Date.now()
+    }
     for (const p of uploadTmpFiles) { try { await unlink(p) } catch {} }
     releaseSlot()
   }
@@ -319,18 +454,43 @@ app.get('/health', (req, res) => res.json({ ok: true, in_flight: inFlight, queue
 app.get('/devices', (req, res) => res.json({ devices: Object.keys(devices) }))
 
 async function handleRun(req, res, kind) {
-  const { url, viewport, fullPage, format, quality, waitFor, recordVideo, cookies } = req.body || {}
+  const { url, viewport, fullPage, format, quality, waitFor, recordVideo, cookies, localStorage, sessionId, httpCredentials } = req.body || {}
   const steps = kind === 'interact' ? (req.body?.steps || []) : []
-  if (!url) return res.status(400).json({ error: 'url is required' })
+  let session = null
+  if (sessionId) {
+    session = sessions.get(String(sessionId))
+    if (!session) return res.status(404).json({ error: 'session not found or expired' })
+    if (session.projectId !== req.project.id) return res.status(403).json({ error: 'session does not belong to this token' })
+  }
+  if (!url && !session) return res.status(400).json({ error: 'url is required (or pass sessionId to reuse current page)' })
   if (kind === 'interact' && !Array.isArray(req.body?.steps)) return res.status(400).json({ error: 'steps array required' })
   if (cookies !== undefined && !Array.isArray(cookies)) return res.status(400).json({ error: 'cookies must be an array' })
+  if (localStorage !== undefined && !Array.isArray(localStorage)) return res.status(400).json({ error: 'localStorage must be an array' })
   const runId = newRunId()
   const startedAt = Date.now()
-  let out, status = 'ok', error = null
+  let out, status = 'ok', error = null, hardTimedOut = false
+  // In session mode, serialize concurrent calls so two requests don't trample the same page.
+  const exec = () => runJob({ url, viewport, fullPage, format, quality, waitFor, steps, recordVideo: !!recordVideo, runId, cookies, localStorage, session, httpCredentials })
+  const work = session ? session.withLock(exec) : exec()
+  let hardTimer
+  const timeout = new Promise((_, rej) => {
+    hardTimer = setTimeout(() => {
+      hardTimedOut = true
+      rej(new Error(`request hard timeout (${REQUEST_HARD_TIMEOUT_MS}ms)`))
+    }, REQUEST_HARD_TIMEOUT_MS)
+  })
   try {
-    out = await runJob({ url, viewport, fullPage, format, quality, waitFor, steps, recordVideo: !!recordVideo, runId, cookies })
+    out = await Promise.race([work, timeout])
   } catch (e) {
     status = 'error'; error = e.message
+  } finally {
+    clearTimeout(hardTimer)
+  }
+  // If a session-mode request timed out, the underlying Playwright call is likely
+  // still running and holding the per-session mutex + a slot. Tear the session
+  // down so subsequent calls get a clean 410 instead of stacking up behind it.
+  if (hardTimedOut && session) {
+    closeBrowserSession(session.id).catch(e => console.error('forced session close failed:', e.message))
   }
   await persistRun(RUNS_DIR, {
     id: runId,
@@ -343,23 +503,95 @@ async function handleRun(req, res, kind) {
     steps: kind === 'interact' ? steps : null,
     status,
     error,
-    source: 'api',
+    source: session ? 'session' : 'api',
     startedAt,
     durationMs: Date.now() - startedAt,
   }, out).catch(e => console.error('persistRun failed:', e.message))
 
   if (status === 'error') return res.status(500).json({ error, run_id: runId })
   res.set('X-Peek-Run-Id', runId).set('Content-Type', out.mime)
+  if (session) res.set('X-Peek-Session-Id', session.id)
   if (out.responseCookies?.length) {
     // Base64-encode JSON so Set-Cookie-style values + unicode survive HTTP header constraints.
     const encoded = Buffer.from(JSON.stringify(out.responseCookies)).toString('base64')
     res.set('X-Peek-Cookies', encoded)
   }
+  if (out.responseLocalStorage?.length) {
+    const encoded = Buffer.from(JSON.stringify(out.responseLocalStorage)).toString('base64')
+    res.set('X-Peek-LocalStorage', encoded)
+  }
   res.send(out.buffer)
 }
 
+mountMcp(app, { baseUrl: `http://127.0.0.1:${PORT}`, validateToken: tok => tokenIndex.get(String(tok)) || null })
 app.post('/screenshot', authReq, (req, res) => handleRun(req, res, 'screenshot'))
 app.post('/interact', authReq, (req, res) => handleRun(req, res, 'interact'))
+
+// --- persistent session lifecycle ---
+function sessionSummary(s, opts = {}) {
+  return {
+    sessionId: s.id,
+    createdAt: new Date(s.createdAt).toISOString(),
+    lastUsedAt: new Date(s.lastUsedAt).toISOString(),
+    expiresAt: new Date(s.expiresAt).toISOString(),
+    idleTimeoutMs: SESSION_IDLE_MS,
+    viewport: s.viewportSpec,
+    ...(opts.url ? { url: opts.url } : {}),
+    ...(opts.cookies ? { cookies: opts.cookies } : {}),
+    ...(opts.localStorage ? { localStorage: opts.localStorage } : {}),
+  }
+}
+
+app.get('/sessions', authReq, (req, res) => {
+  const items = []
+  for (const s of sessions.values()) {
+    if (s.projectId !== req.project.id) continue
+    items.push({
+      sessionId: s.id,
+      createdAt: new Date(s.createdAt).toISOString(),
+      lastUsedAt: new Date(s.lastUsedAt).toISOString(),
+      expiresAt: new Date(s.expiresAt).toISOString(),
+      viewport: s.viewportSpec,
+    })
+  }
+  res.json({ sessions: items, idleTimeoutMs: SESSION_IDLE_MS })
+})
+
+app.post('/session', authReq, async (req, res) => {
+  const { viewport, cookies, localStorage } = req.body || {}
+  if (cookies !== undefined && !Array.isArray(cookies)) return res.status(400).json({ error: 'cookies must be an array' })
+  if (localStorage !== undefined && !Array.isArray(localStorage)) return res.status(400).json({ error: 'localStorage must be an array' })
+  try {
+    const s = await createBrowserSession({ project: req.project, viewport, cookies, localStorage })
+    res.status(201).json(sessionSummary(s))
+  } catch (e) {
+    res.status(409).json({ error: e.message })
+  }
+})
+
+app.get('/session/:id', authReq, async (req, res) => {
+  const s = sessions.get(req.params.id)
+  if (!s) return res.status(404).json({ error: 'session not found or expired' })
+  if (s.projectId !== req.project.id) return res.status(403).json({ error: 'session does not belong to this token' })
+  let url = null, cookies = [], lsFlat = []
+  try { url = s.page.url() } catch {}
+  try {
+    const state = await s.context.storageState()
+    cookies = state.cookies || []
+    for (const o of state.origins || []) {
+      for (const item of o.localStorage || []) lsFlat.push({ origin: o.origin, key: item.name, value: item.value })
+    }
+  } catch {}
+  res.json(sessionSummary(s, { url, cookies, localStorage: lsFlat }))
+})
+
+app.delete('/session/:id', authReq, async (req, res) => {
+  const s = sessions.get(req.params.id)
+  if (!s) return res.status(404).json({ error: 'session not found or expired' })
+  if (s.projectId !== req.project.id) return res.status(403).json({ error: 'session does not belong to this token' })
+  await closeBrowserSession(req.params.id)
+  res.status(204).end()
+})
 
 // --- web UI ---
 app.get('/login', async (req, res) => {
@@ -542,6 +774,7 @@ getBrowser().then(() => console.log('browser ready')).catch(e => console.error('
 
 const shutdown = async () => {
   console.log('shutting down…')
+  for (const id of Array.from(sessions.keys())) { try { await closeBrowserSession(id) } catch {} }
   try { await browser?.close() } catch {}
   try { await pool.end() } catch {}
   process.exit(0)
