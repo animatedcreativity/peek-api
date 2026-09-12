@@ -14,6 +14,34 @@ import { z } from 'zod'
 
 const MAX_IMAGE_BYTES = 4 * 1024 * 1024 // keep responses well under client limits
 
+// 2026-09-12: every run is persisted by the HTTP API under RUNS_DIR (/mnt/storagebox/peek-api-runs, 5 TB box).
+// Expose that path, and optionally register the file in the img pool (img-mcp on this box) so the caller gets
+// a signed download link in the same call. IMG_MCP_URL = http://127.0.0.1:3073/t/<agent-token>/mcp
+const RUNS_DIR = process.env.RUNS_DIR || new URL('./runs', import.meta.url).pathname
+const IMG_MCP_URL = process.env.IMG_MCP_URL || ''
+const runPath = (out) => {
+  if (!out?.runId) return null
+  const ext = (out.mime || '').includes('pdf') ? 'pdf' : (out.mime || '').includes('jpeg') ? 'jpg' : 'png'
+  return `${RUNS_DIR}/${out.runId.slice(0, 2)}/${out.runId}/out.${ext}`
+}
+async function poolAdd(path, label) {
+  if (!IMG_MCP_URL) return { error: 'IMG_MCP_URL not configured' }
+  try {
+    const r = await fetch(IMG_MCP_URL, {
+      method: 'POST', signal: AbortSignal.timeout(20000),
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'img_add', arguments: { paths: [path], label: label || 'peek' } } }),
+    })
+    const raw = await r.text()
+    const line = raw.split('\n').map(l => l.replace(/^data:\s*/, '').trim()).find(l => l.startsWith('{'))
+    const j = JSON.parse(line)
+    if (j.error) return { error: j.error.message || 'img-mcp error' }
+    const inner = JSON.parse(j.result.content[0].text)
+    const a = (inner.added || [])[0]
+    return a ? { id: a.id, download: a.download, bytes: a.bytes } : { error: 'no id returned' }
+  } catch (e) { return { error: String(e.message).slice(0, 200) } }
+}
+
 function buildServer(baseUrl, token) {
   const server = new McpServer({ name: 'peek-api', version: '0.3.0' })
 
@@ -33,7 +61,11 @@ function buildServer(baseUrl, token) {
     return { buffer: Buffer.from(await res.arrayBuffer()), mime: res.headers.get('content-type') || 'image/png', runId }
   }
 
-  const imageResult = (out, text) => {
+  const imageResult = (out, text, pool) => {
+    const p = runPath(out)
+    if (p) text += ` File on the box: ${p}`
+    if (pool && pool.id) text += ` Pool id ${pool.id}, download: ${pool.download}`
+    else if (pool && pool.error) text += ` (img pool: ${pool.error})`
     if (out.buffer.length > MAX_IMAGE_BYTES) {
       return { content: [{ type: 'text', text: `${text} Image is ${(out.buffer.length / 1048576).toFixed(1)} MB, too large to return inline — open run ${out.runId} in the peek UI, or re-run with a smaller viewport / jpeg format.` }] }
     }
@@ -60,8 +92,9 @@ function buildServer(baseUrl, token) {
       basicAuthUser: z.string().optional().describe('HTTP basic auth username.'),
       basicAuthPass: z.string().optional().describe('HTTP basic auth password.'),
       cookies: z.array(z.object({ name: z.string(), value: z.string(), domain: z.string().optional(), path: z.string().optional(), url: z.string().optional() })).optional().describe('Cookies to set before loading.'),
+      pool: z.boolean().optional().describe('Also register the render in the img pool (img-mcp) and return its id + signed download link. The file path on the box is always returned.').optional().describe('Cookies to set before loading.'),
     },
-  }, async ({ url, width, height, fullPage, waitMs, waitFor, format, quality, basicAuthUser, basicAuthPass, cookies }) => {
+  }, async ({ url, width, height, fullPage, waitMs, waitFor, format, quality, basicAuthUser, basicAuthPass, cookies, pool }) => {
     const body = {
       url,
       viewport: { width: width ?? 1280, height: height ?? 800 },
@@ -74,7 +107,8 @@ function buildServer(baseUrl, token) {
     if (cookies) body.cookies = cookies
     if (basicAuthUser) body.httpCredentials = { username: basicAuthUser, password: basicAuthPass ?? '' }
     const out = await call('/screenshot', body)
-    return imageResult(out, `Rendered ${url} at ${body.viewport.width}x${body.viewport.height}${fullPage ? ' (full page)' : ''}, ${(out.buffer.length / 1024).toFixed(0)} KB, run ${out.runId}.`)
+    const pooled = pool ? await poolAdd(runPath(out), `peek ${url}`) : null
+    return imageResult(out, `Rendered ${url} at ${body.viewport.width}x${body.viewport.height}${fullPage ? ' (full page)' : ''}, ${(out.buffer.length / 1024).toFixed(0)} KB, run ${out.runId}.`, pooled)
   })
 
   server.registerTool('interact', {
@@ -88,12 +122,14 @@ function buildServer(baseUrl, token) {
       fullPage: z.boolean().optional(),
       basicAuthUser: z.string().optional(),
       basicAuthPass: z.string().optional(),
+      pool: z.boolean().optional().describe('Also register the render in the img pool (img-mcp) and return its id + signed download link. The file path on the box is always returned.')
     },
-  }, async ({ url, steps, width, height, fullPage, basicAuthUser, basicAuthPass }) => {
+  }, async ({ url, steps, width, height, fullPage, basicAuthUser, basicAuthPass, pool }) => {
     const body = { url, steps, viewport: { width: width ?? 1280, height: height ?? 800 }, fullPage: !!fullPage, format: 'png' }
     if (basicAuthUser) body.httpCredentials = { username: basicAuthUser, password: basicAuthPass ?? '' }
     const out = await call('/interact', body)
-    return imageResult(out, `Ran ${steps.length} step(s) on ${url}, ${(out.buffer.length / 1024).toFixed(0)} KB, run ${out.runId}.`)
+    const pooled = pool ? await poolAdd(runPath(out), `peek interact ${url}`) : null
+    return imageResult(out, `Ran ${steps.length} step(s) on ${url}, ${(out.buffer.length / 1024).toFixed(0)} KB, run ${out.runId}.`, pooled)
   })
 
   server.registerTool('health', {
